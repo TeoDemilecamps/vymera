@@ -204,9 +204,12 @@ h3{font-size:1em;color:var(--navy)}
   <button class="scn" data-scn="fx"><b>3 · Dollar swing</b><span>USD −3% vs EUR: currency explained</span></button>
   <button class="scn" data-scn="tariff"><b>4 · Replay: April 2025 tariff shock</b><span>Real VIX, day by day. Rule triggers</span></button>
   <button class="scn" data-scn="hype"><b>5 · Hype buy</b><span>TikTok tip: cool-off before buying</span></button>
+  <button class="scn" data-scn="panic"><b>6 · Sell-off + panic risk (live API)</b><span>Market −17%, app opened 25× a day → model on PythonAnywhere</span></button>
   <button class="scn" data-scn="reset"><b>↺ Restart onboarding</b><span>Fresh user, from the first screen</span></button>
 
-  <h4>Model in the browser</h4>
+  <h4>Panic-risk model · PythonAnywhere</h4>
+  <div class="mini" id="apiInfo">not called yet</div>
+  <h4>Market-weather model · in the browser</h4>
   <div class="mini" id="modelInfo">loading…</div>
 </aside>
 
@@ -216,6 +219,11 @@ h3{font-size:1em;color:var(--navy)}
    ========================================================== */
 const MODEL = /*__MODEL__*/null;
 const VIX = /*__VIX__*/null;
+/* Panic-risk model (fintech.py) is DEPLOYED on PythonAnywhere: the app sends the user's inputs there.
+   For a local test, open index.html?api=http://127.0.0.1:5000                                          */
+const API_BASE = (new URLSearchParams(location.search).get('api') || 'https://teodemilecamps.pythonanywhere.com').replace(/\/$/,'');
+/* Same coefficients as fintech.joblib, used ONLY if the server cannot be reached (clearly labelled in the UI) */
+const PANIC_OFFLINE = /*__PANIC__*/null;
 
 /* ==========================================================
    ML: logistic regression, same features as the Python model
@@ -265,7 +273,8 @@ const mk = (id, value, broker)=>({id, value, broker, ...LIB[id]});
 const PORTFOLIO = [mk('eunl',1650,'Trade Republic'), mk('nvda',520,'Trade Republic'), mk('xmme',300,'Revolut'), mk('itx',280,'Revolut')];
 const S = {
   onboarded:false, obStep:0,
-  profile:{horizon:null, reaction:null, brokers:[], name:'Lena'},
+  profile:{horizon:null, reaction:null, checks:null, brokers:[], name:'Lena'},
+  panic:null, panicOverride:null,
   tab:'home', sub:null, detail:'plain',
   vix:{close:[...VIX.recent.close], high:[...VIX.recent.high], low:[...VIX.recent.low], dates:[...VIX.recent.dates]},
   weather:null,
@@ -331,6 +340,72 @@ function riskScore(){
 }
 
 /* ==========================================================
+   PANIC-RISK MODEL (logistic regression on PythonAnywhere)
+   inputs → POST /api/predict → probability of a panic sale
+   ========================================================== */
+const PANIC_LEVEL = {
+  low:{label:'Low', pill:'green', text:'You are likely to stay calm and stick to your plan. Vymera stays quiet.'},
+  moderate:{label:'Moderate', pill:'amber', text:'Some risk of an emotional decision. Vymera shows the explanation first, before any sell button.'},
+  high:{label:'High', pill:'coral', text:'High risk of a panic sale. Vymera adds a cool-off pause before any sell and suggests talking it through.'}
+};
+const clamp = (v,lo,hi)=>Math.max(lo,Math.min(hi,v));
+function panicInputs(){
+  const T=total(), B=S.base.reduce((a,h)=>a+h.value,0);
+  const dd = B>0 ? Math.max(0,(B-T)/B*100) : 0;                          // fall from the peak (start value)
+  const single = T>0 ? S.holdings.filter(h=>h.type!=='ETF').reduce((a,h)=>a+h.value,0)/T*100 : 0;
+  const o = S.panicOverride||{};
+  return {
+    app_checks_per_day: +clamp(o.app_checks_per_day ?? S.profile.checks ?? 4, 0, 30).toFixed(1),
+    portfolio_drawdown_pct: +clamp(o.portfolio_drawdown_pct ?? dd, 5, 40).toFixed(1),   // model was trained on 5–40%
+    single_stock_crypto_share_pct: +clamp(o.single_stock_crypto_share_pct ?? single, 0, 100).toFixed(1)
+  };
+}
+function panicOffline(x){
+  let z=PANIC_OFFLINE.intercept; PANIC_OFFLINE.features.forEach((k,j)=>{ z+=PANIC_OFFLINE.coef[j]*(x[k]-PANIC_OFFLINE.mean[j])/PANIC_OFFLINE.scale[j]; });
+  const stays=1/(1+Math.exp(-z)), panic=1-stays;
+  return {probability_panic_sale:+panic.toFixed(4), probability_stays_invested:+stays.toFixed(4), risk_level:panic<0.3?'low':panic<0.6?'moderate':'high'};
+}
+async function checkPanic(){
+  const inputs = panicInputs(), t0 = performance.now();
+  S.panic = {...(S.panic||{}), status:'loading', inputs}; refreshPanicUI();
+  const ctrl = new AbortController(), timer = setTimeout(()=>ctrl.abort(), 9000);
+  try{
+    const r = await fetch(API_BASE+'/api/predict', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(inputs), signal:ctrl.signal});
+    const body = await r.json();
+    if(!r.ok) throw new Error(body.error||('HTTP '+r.status));
+    S.panic = {status:'live', res:body, inputs, ms:Math.round(performance.now()-t0), at:new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'})};
+  }catch(err){
+    S.panic = {status:'offline', res:panicOffline(inputs), inputs, error:String(err.name==='AbortError'?'timeout':err.message||err)};
+  }finally{ clearTimeout(timer); }
+  refreshPanicUI();
+  return S.panic;
+}
+function panicLevel(){ return S.panic && S.panic.res ? S.panic.res.risk_level : null; }
+function refreshPanicUI(){
+  const card=$('#panicCard'); if(card) card.outerHTML = PanicCard();
+  const c2=$('#panicCard'); if(c2) c2.querySelectorAll('[data-act]').forEach(b=>b.onclick=(e)=>{ e.stopPropagation(); act(b.dataset.act, b.dataset); });
+  updateModelInfo();
+}
+function PanicCard(){
+  const P=S.panic, x=panicInputs(), host=API_BASE.replace(/^https?:\/\//,'');
+  const status = !P ? `<span class="xs muted">Model on ${host}</span>`
+    : P.status==='loading' ? `<span class="xs muted">⏳ Asking the model on ${host}…</span>`
+    : P.status==='live' ? `<span class="xs" style="color:var(--green-d)">● Live prediction from ${host} · ${P.ms} ms · ${P.at}</span>`
+    : `<span class="xs" style="color:#A8620B">○ Model server not reachable (${P.error}). Showing the offline copy of the same model.</span>`;
+  const L = P&&P.res ? PANIC_LEVEL[P.res.risk_level] : null;
+  return `<div class="card" id="panicCard">
+    <div class="row between"><div class="eyebrow">Panic risk · ML model</div>${L?`<span class="pill ${L.pill}">${L.label}</span>`:''}</div>
+    ${P&&P.res?`<div class="row" style="gap:12px;margin-top:8px;align-items:flex-end"><b style="font-size:2.1em;color:var(--navy);line-height:1">${Math.round(P.res.probability_panic_sale*100)}%</b><span class="small muted">chance of a panic sale in the next 3 trading days</span></div>
+      <div class="bar" style="margin-top:10px;height:8px"><i style="width:${P.res.probability_panic_sale*100}%;background:${P.res.risk_level==='low'?'var(--green)':P.res.risk_level==='moderate'?'var(--amber)':'var(--coral)'}"></i></div>
+      <div class="small" style="margin-top:8px;color:var(--ink)">${L.text}</div>`
+    :`<p class="small muted" style="margin-top:6px">How likely are you to sell in a panic after a drop? Our model estimates it from three signals about you.</p>`}
+    <div class="xs muted" style="margin-top:8px;line-height:1.6">Inputs sent: app checks/day <b>${(P&&P.inputs||x).app_checks_per_day}</b> · drawdown <b>${(P&&P.inputs||x).portfolio_drawdown_pct}%</b> · single stocks/crypto <b>${(P&&P.inputs||x).single_stock_crypto_share_pct}%</b></div>
+    <div style="margin-top:6px">${status}</div>
+    <div class="row" style="gap:8px;margin-top:10px"><button class="btn primary" style="padding:10px" data-act="checkPanic">${P?'Check again':'Check my panic risk'}</button><button class="btn line" style="padding:10px;width:auto" data-act="panicInputs">Adjust</button></div>
+  </div>`;
+}
+
+/* ==========================================================
    DECISION LOGIC (what Vymera recommends)
    ========================================================== */
 function recommend(att){
@@ -340,6 +415,7 @@ function recommend(att){
   if(short && w==='stormy'){ rec='reduce'; why='You need this money within 2 years and a storm is likely, so lowering risk protects what you need soon.'; }
   else if(ex.top.share > S.concLimit && att.specific < -0.01){ rec='rebalance'; why=`Most of the extra loss came from one company that is ${(ex.top.share*100).toFixed(0)}% of your money, above your own ${(S.concLimit*100).toFixed(0)}% limit.`; }
   else { rec='hold'; why = long ? 'You invest for 5+ years. Drops like this are normal along the way, and selling now would lock in the loss.' : 'This move is within normal market swings. Your plan still works.'; }
+  if(panicLevel()==='high' && rec!=='reduce') why += ' Our model also sees a high panic risk for you right now, so waiting a day before any sale is the safer choice.';
   return {rec, why};
 }
 
@@ -389,8 +465,9 @@ function Onboarding(){
     <h1 style="margin-top:6px">Your portfolio drops 15% in a week. What’s your gut reaction?</h1>
     <p class="muted small" style="margin-top:6px">No wrong answer. It helps us time explanations for you.</p>
     ${[['sell','Sell before it gets worse','totally normal feeling'],['call','Call someone I trust','parent, friend, group chat'],['wait','Wait and check the news',''],['buy','Buy more while it’s cheap','']].map(([k,t,s])=>`<button class="choice ${S.profile.reaction===k?'on':''}" data-r="${k}">${t}${s?`<span>${s}</span>`:''}</button>`).join('')}
+    <div class="field" style="margin-top:14px"><label>On a normal week, how often do you open your investing app?</label><div class="chips">${[[0.5,'A few times a week'],[2,'1–2× a day'],[5,'3–6× a day'],[12,'About every hour'],[25,'All the time']].map(([v,n])=>`<button class="chip ${S.profile.checks===v?'on':''}" data-c="${v}">${n}</button>`).join('')}</div><div class="xs muted" style="margin-top:6px">Checking a lot is a strong sign of stress. Our panic-risk model uses it.</div></div>
     <div class="grow"></div>
-    <button class="btn primary" data-ob="next" ${S.profile.reaction?'':'disabled'}>Continue</button>
+    <button class="btn primary" data-ob="next" ${S.profile.reaction&&S.profile.checks!=null?'':'disabled'}>Continue</button>
   </div>`;
   if(st===3) return `<div class="ob">${steps}
     <div class="eyebrow">Step 3 of 3 · Connect</div>
@@ -433,12 +510,13 @@ function bindOnboarding(){
     if(k==='next'){ S.obStep++; render(); }
     else if(k==='manual'){ S.obStep=4; render(); }
     else if(k==='back'){ S.obStep=3; render(); }
-    else if(k==='custom'){ if(applyDraft()){ S.onboarded=true; S.tab='home'; computeWeather(); render(); setTimeout(()=>act('snapshot',{}),250); } }
-    else { S.onboarded=true; S.tab='home'; computeWeather(); render(); }
+    else if(k==='custom'){ if(applyDraft()){ S.onboarded=true; S.tab='home'; computeWeather(); render(); checkPanic(); setTimeout(()=>act('snapshot',{}),250); } }
+    else { S.onboarded=true; S.tab='home'; computeWeather(); render(); checkPanic(); }
   });
   bindPortfolioForm(view, ()=>{ const b=$('#obCustom'); if(b) b.disabled = draftTotal()<=0; });
   view.querySelectorAll('[data-h]').forEach(b=>b.onclick=()=>{S.profile.horizon=b.dataset.h; render();});
   view.querySelectorAll('[data-r]').forEach(b=>b.onclick=()=>{S.profile.reaction=b.dataset.r; render();});
+  view.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>{S.profile.checks=+b.dataset.c; render();});
   view.querySelectorAll('[data-b]').forEach(b=>b.onclick=()=>{const k=b.dataset.b,a=S.profile.brokers; a.includes(k)?a.splice(a.indexOf(k),1):a.push(k); render();});
 }
 
@@ -478,6 +556,8 @@ function Home(){
     <div class="row between"><div class="eyebrow">Your market-risk assessment</div><span class="pill ${col}">${r.level} · ${r.score}/100</span></div>
     <div class="bar" style="margin-top:10px;height:8px"><i style="width:${r.score}%;background:${r.level==='Low'?'var(--green)':r.level==='Medium'?'var(--amber)':'var(--coral)'}"></i></div>
     <div class="small" style="margin-top:8px;color:var(--ink)">${r.tips[0]}</div><div class="small link" style="margin-top:6px">See full breakdown ›</div></button>`; })()}
+
+  ${PanicCard()}
 
   <div class="card">
     <div class="row between"><div class="eyebrow">Market weather · next 2 weeks</div><span class="pill ${B.pill}">${B.label}</span></div>
@@ -537,6 +617,7 @@ function AlertDetail(a){
   return `<button class="back" data-act="backAlerts">‹ Alerts</button>
   <div class="eyebrow">${a.time} · ${a.kind}</div>
   <h1 style="margin-top:4px;font-size:1.55em">${a.headline}</h1>
+  ${S.panic&&S.panic.res?(()=>{ const lv=S.panic.res.risk_level, L=PANIC_LEVEL[lv]; return `<div class="card" style="border:1.5px solid ${lv==='high'?'var(--coral)':lv==='moderate'?'var(--amber)':'var(--line)'};box-shadow:none"><div class="row between"><b style="color:var(--navy)">Your panic risk right now: ${Math.round(S.panic.res.probability_panic_sale*100)}%</b><span class="pill ${L.pill}">${L.label}</span></div><div class="small" style="margin-top:6px">${lv==='high'?'You are checking a lot and your portfolio is down. People in this state often sell at the worst moment. Read the explanation first; any sell will ask you to wait 10 seconds.':lv==='moderate'?'Some risk of an emotional move. Take a minute with the explanation below before deciding.':'You seem calm. Here is what happened, so you can decide with a clear head.'}</div><div class="xs muted" style="margin-top:6px">${S.panic.status==='live'?'Live prediction from our ML model on PythonAnywhere':'Offline copy of our ML model (server not reachable)'}</div></div>`; })():''}
 
   <div class="card">
     <h3>What moved your money</h3>
@@ -663,6 +744,15 @@ function act(a, d){
   else if(a==='backRules'){ S.sub=null; render(); }
   else if(a==='saveRule'){ saveRule(); }
   else if(a==='openProposal'){ openProposal(d.id); }
+  else if(a==='checkPanic'){ checkPanic(); }
+  else if(a==='panicInputs'){ const x=panicInputs();
+    sheet(`<h2>Panic-risk inputs</h2><p class="small muted" style="margin-top:6px">Vymera fills these in from your profile and portfolio. Change them to see how the model reacts.</p>
+      ${[['app_checks_per_day','App checks per day',0,30,0.5,''],['portfolio_drawdown_pct','Drop from your peak',5,40,0.5,'%'],['single_stock_crypto_share_pct','In single stocks or crypto',0,100,1,'%']].map(([k,n,lo,hi,st,u])=>`<div class="field"><label>${n}: <b id="v_${k}">${x[k]}${u}</b></label><input type="range" min="${lo}" max="${hi}" step="${st}" value="${x[k]}" data-pk="${k}" data-u="${u}" style="width:100%"></div>`).join('')}
+      <button class="btn primary" style="margin-top:14px" id="pRun">Ask the model</button><button class="btn line" style="margin-top:8px" id="pAuto">Use my real data again</button>`, (root)=>{
+      root.querySelectorAll('[data-pk]').forEach(r=>r.oninput=()=>{ $('#v_'+r.dataset.pk,root).textContent=r.value+r.dataset.u; });
+      $('#pRun',root).onclick=()=>{ S.panicOverride={}; root.querySelectorAll('[data-pk]').forEach(r=>S.panicOverride[r.dataset.pk]=+r.value); closeSheet(); render(); checkPanic(); };
+      $('#pAuto',root).onclick=()=>{ S.panicOverride=null; closeSheet(); render(); checkPanic(); };
+    }); }
   else if(a==='undo'){ const h=S.history.find(x=>x.id===d.id); h.undo=false; h.note+=' · Undone'; toast('Undone. Your portfolio is back as it was.','↺'); render(); }
   else if(a==='snapshot'){ const r=riskScore(); const mx=[40,30,15,15];
     sheet(`<div class="eyebrow">Personal risk assessment</div><h2 style="margin-top:4px">Market risk: ${r.level} (${r.score}/100)</h2>
@@ -700,8 +790,10 @@ function confirmSheet(title, what, amt, done){
     <div class="row between small" style="margin-top:6px"><span class="muted">Possible tax on gains</span><b>check with broker</b></div>
     <div class="row between small" style="margin-top:6px"><span class="muted">Executed via</span><b>Trade Republic</b></div></div>
     <p class="xs muted" style="margin-top:10px">${S.trialMode?'Trial mode is on: this is a simulation, no real trade.':'Order is sent to your broker. You can undo within 24h.'}</p>
-    <button class="btn green" style="margin-top:12px" id="cfm">Confirm with one tap</button>
+    ${panicLevel()==='high'?`<div class="card" style="background:var(--amber-l);box-shadow:none;margin-top:10px"><b style="color:#A8620B">Cool-off: your panic risk is high</b><div class="small" style="margin-top:4px">Take <b id="cfCd">10</b> seconds. Selling in a panic is the most common regret in our interviews.</div></div>`:''}
+    <button class="btn green" style="margin-top:12px" id="cfm" ${panicLevel()==='high'?'disabled':''}>Confirm with one tap</button>
     <button class="btn line" style="margin-top:8px" data-close>Not now</button>`, (root)=>{
+      if(panicLevel()==='high'){ let s=10; const t=setInterval(()=>{ s--; const e=$('#cfCd',root); if(!e){clearInterval(t);return;} e.textContent=s; if(s<=0){ clearInterval(t); $('#cfm',root).disabled=false; } },1000); }   // WHILE countdown > 0, confirm stays disabled
       $('#cfm',root).onclick=()=>{ closeSheet(); log(title, what+(S.trialMode?' (trial)':''), true); toast(`${title} ${S.trialMode?'simulated':'sent'}. Undo anytime in the next 24h.`,'✓'); done&&done(); };
     });
 }
@@ -743,11 +835,11 @@ function makeAlert(sc, kind){
   S.alerts.unshift(a); S.unread++;
   return a;
 }
-function ensureOnboarded(){ if(!S.onboarded){ S.onboarded=true; S.profile.horizon=S.profile.horizon||'5+'; S.profile.reaction=S.profile.reaction||'call'; S.profile.brokers=S.profile.brokers.length?S.profile.brokers:['tr','rev']; } }
+function ensureOnboarded(){ if(!S.onboarded){ S.onboarded=true; S.profile.horizon=S.profile.horizon||'5+'; S.profile.reaction=S.profile.reaction||'call'; S.profile.checks=S.profile.checks??4; S.profile.brokers=S.profile.brokers.length?S.profile.brokers:['tr','rev']; } }
 function scenario(k){
   document.querySelectorAll('.scn').forEach(b=>b.classList.toggle('active', b.dataset.scn===k));
   closeSheet();
-  if(k==='reset'){ resetMarket(); Object.assign(S,{onboarded:false,obStep:0,alerts:[],unread:0,proposals:[],history:[],sub:null,tab:'home'}); S.profile={horizon:null,reaction:null,brokers:[],name:'Lena'}; S.base=JSON.parse(JSON.stringify(PORTFOLIO)); S.custom=false; S.draft={}; S.holdings=JSON.parse(JSON.stringify(PORTFOLIO)); S.dayMove=0.004; render(); return; }
+  if(k==='reset'){ resetMarket(); Object.assign(S,{onboarded:false,obStep:0,alerts:[],unread:0,proposals:[],history:[],sub:null,tab:'home'}); S.profile={horizon:null,reaction:null,checks:null,brokers:[],name:'Lena'}; S.panic=null; S.panicOverride=null; S.base=JSON.parse(JSON.stringify(PORTFOLIO)); S.custom=false; S.draft={}; S.holdings=JSON.parse(JSON.stringify(PORTFOLIO)); S.dayMove=0.004; render(); return; }
   ensureOnboarded(); resetMarket();
   if(k==='normal'){ S.tab='home'; S.sub=null; render(); toast(`Market weather: ${BAND[band(S.weather.p)].label}. Model says ${S.weather.p<0.01?'under 1':(S.weather.p*100).toFixed(0)}% storm chance.`,'☀'); return; }
   if(k==='tech'){
@@ -757,7 +849,7 @@ function scenario(k){
         headline:`Your portfolio fell ${pc(att.total)}. ${share}% of that came from ${w.h.short}.`,
         explain:`The whole market slipped ${pc(-0.024)} after weaker chip-demand news. Tech stocks fell harder: ${w.h.short} moved ${pc(w.ret)}. Your biggest single name, ${ex.top.name}, is ${(ex.top.share*100).toFixed(0)}% of your money (counting what sits inside your ETFs). Broad ETFs moved about as much as the market, which is normal.`,
         sources:'Holdings: your brokers (read-only, demo) · Prices: exchange close · FX: ECB reference rate · Market weather: Vymera model on CBOE VIX', lesson:'conc'}; }}, 'Explained alert');
-    S.tab='alerts'; S.sub=null; render(); toast(a.title,'V', ()=>act('openAlert',{id:a.id})); return;
+    S.tab='alerts'; S.sub=null; render(); toast(a.title,'V', ()=>act('openAlert',{id:a.id})); checkPanic(); return;
   }
   if(k==='fx'){
     pushVix([[15.6,14.0,15.2]]);
@@ -770,6 +862,7 @@ function scenario(k){
   }
   if(k==='tariff'){ replayTariff(); return; }
   if(k==='hype'){ hype(); return; }
+  if(k==='panic'){ panicScenario(); return; }
 }
 function replayTariff(){
   const d=VIX.tariff_2025; let i=d.dates.indexOf('2025-02-14'); const end=d.dates.indexOf('2025-04-10');
@@ -809,6 +902,18 @@ function openProposal(id){
       $('#pPause',root).onclick=()=>{ p.status='declined'; S.rules.find(r=>r.when==='stormy').on=false; closeSheet(); toast('Calm shield paused.','⏸'); render(); };
     });
 }
+function panicScenario(){
+  // A COVID-sized sell-off (market −17%), and Lena now opens her app "all the time" (25 times a day).
+  pushVix([[29.5,24.1,28.8],[34.2,28.0,33.1]]);
+  const a=makeAlert({market:-0.17, fx:-0.01, local:{nvda:-0.38, aapl:-0.25, tsla:-0.40, itx:-0.12, xmme:-0.19, btc:-0.40},
+    text:(att,ex)=>({title:`Down ${eur(Math.abs(att.eurTotal))} in a sell-off. Here’s why`, sub:'A market-wide drop, made bigger by tech',
+      headline:`Your portfolio fell ${pc(att.total)}. ${Math.round(Math.abs(att.market/att.total)*100)}% of that is the whole market.`,
+      explain:`Global markets fell about 17% in two weeks on recession fears, similar to March 2020. Your portfolio moves ${ex.beta.toFixed(2)}× the market, so it fell more, mostly through tech. This is a market-wide move, not a mistake in your picks. Drops like this have recovered within 1–3 years in most past sell-offs.`,
+      sources:'Market: index close (simulated sell-off) · Holdings: your brokers (read-only, demo) · Panic risk: Vymera ML model on PythonAnywhere', lesson:'conc'})}, 'Explained alert');
+  S.panicOverride={app_checks_per_day:25};   // = "All the time" in onboarding
+  S.tab='home'; S.sub=null; render();
+  checkPanic().then(P=>{ const lv=P.res.risk_level; a.rec=recommend(a.att); render(); toast(`Panic risk ${Math.round(P.res.probability_panic_sale*100)}% (${PANIC_LEVEL[lv].label}). ${lv==='high'?'Cool-off is on before any sale.':'Explanation first.'} Tap to read.`, '🧠', ()=>act('openAlert',{id:a.id})); });
+}
 function hype(){
   S.tab='home'; S.sub=null; render();
   const ex=exposure(), buy=200, after=(ex.nvda*ex.T+buy)/(ex.T+buy);
@@ -839,6 +944,11 @@ let toastT=null;
 function toast(msg, ic='V', onClick){ const s=$('#screen'); s.querySelector('.toast')?.remove(); const t=document.createElement('div'); t.className='toast'; t.innerHTML=`<div class="ic">${ic}</div><div class="small"><b>Vymera</b><div style="opacity:.85">${msg}</div></div>`; s.appendChild(t);
   t.onclick=()=>{t.remove(); onClick&&onClick();}; clearTimeout(toastT); toastT=setTimeout(()=>t.remove(), 4200); }
 function updateModelInfo(){
+  const ai=$('#apiInfo'), P=S.panic;
+  if(ai) ai.innerHTML = `POST ${API_BASE.replace(/^https?:\/\//,'')}<br>/api/predict<br>` + (!P?'<span style="opacity:.6">not called yet</span>'
+    : P.status==='loading'?'⏳ waiting…'
+    : `checks&nbsp;&nbsp;${P.inputs.app_checks_per_day}<br>drawdn&nbsp;&nbsp;${P.inputs.portfolio_drawdown_pct}%<br>single&nbsp;&nbsp;${P.inputs.single_stock_crypto_share_pct}%<br>p(panic) <b>${(P.res.probability_panic_sale*100).toFixed(1)}%</b> → <b>${PANIC_LEVEL[P.res.risk_level].label}</b><br>` +
+      (P.status==='live'?`<b>● live</b> · ${P.ms} ms · ${P.at}`:`<span style="color:#F2A541">○ offline copy (${P.error})</span>`));
   if(!S.weather) return;
   const f=featuresAt(S.vix.close,S.vix.high,S.vix.low,S.vix.close.length-1);
   $('#modelInfo').innerHTML=`date&nbsp;&nbsp;&nbsp;&nbsp;${S.vix.dates.at(-1)}<br>VIX&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;${f.vix.toFixed(2)}<br>vs MA20&nbsp;${f.ratio_ma20.toFixed(2)}<br>5d chg&nbsp;&nbsp;${pc(f.chg_5d)}<br>p(storm) <b>${(S.weather.p*100).toFixed(1)}%</b> → <b>${BAND[band(S.weather.p)].label}</b><br><span style="opacity:.6">logistic regression · 10 features<br>test AUC ${MODEL.test_auc} (2019–2026)</span>`;
