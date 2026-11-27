@@ -1,0 +1,25 @@
+{
+ "model": "logistic regression (fintech.py, Activity 7.1)",
+ "target": "stays_invested (1 = sells <20% in next 3 trading days)",
+ "features": [
+  "app_checks_per_day",
+  "portfolio_drawdown_pct",
+  "single_stock_crypto_share_pct"
+ ],
+ "mean": [
+  15.0985,
+  22.23218,
+  49.09183333
+ ],
+ "scale": [
+  8.74154271,
+  10.08737663,
+  28.20613024
+ ],
+ "coef": [
+  -1.05175656,
+  -0.92216278,
+  -0.70871301
+ ],
+ "intercept": 0.02884681
+}
